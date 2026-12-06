@@ -796,18 +796,47 @@ def run_checkin(account_user=None, account_pwd=None):
             current_url = driver.current_url or ""
             # 除 URL 外额外确认登录表单已消失：若登录失败页既不含 /auth/ 又含 /account，
             # 仅靠 URL 会误判为登录成功
-            login_form_present = bool(driver.find_elements(By.NAME, 'login-field'))
-            if (not login_form_present and "/auth/" not in current_url
-                    and ("/dashboard" in current_url or "/account" in current_url)):
+            # 登录结果轮询（最多 25 秒）：原固定 sleep(5) 会把慢响应误判成登录失败
+            login_ok = False
+            login_form_present = True
+            deadline = time.time() + 25
+            while time.time() < deadline:
+                current_url = driver.current_url or ""
+                login_form_present = bool(driver.find_elements(By.NAME, 'login-field'))
+                if (not login_form_present and "/auth/" not in current_url
+                        and ("/dashboard" in current_url or "/account" in current_url)):
+                    login_ok = True
+                    break
+                time.sleep(1)
+            if login_ok:
                 logger_adapter.info("登录成功！")
                 save_cookies(driver, current_user)
                 driver.get("https://app.rainyun.com/account/reward/earn")
                 time.sleep(2)
             else:
+                # 抓取页面可见提示（密码错误/风控/验证码等），避免只报“登录失败”无从定位
+                err_text = ""
+                try:
+                    for sel in ('.Vue-Toastification__toast', '[class*="toast"]', '.el-message',
+                                '[role="alert"]', '.invalid-feedback'):
+                        for el in driver.find_elements(By.CSS_SELECTOR, sel):
+                            t = (el.text or "").strip()
+                            if t:
+                                err_text += (" | " if err_text else "") + t
+                    if not err_text:
+                        body_text = driver.find_element(By.TAG_NAME, "body").text or ""
+                        for line in body_text.splitlines():
+                            if any(k in line for k in ("密码", "账号", "失败", "频繁", "验证", "锁定")):
+                                err_text += (" | " if err_text else "") + line.strip()[:80]
+                                break
+                except Exception:
+                    pass
+                fail_msg = "登录失败" + (f"（页面提示：{err_text[:200]}）" if err_text else
+                                      "（无页面提示，疑似风控/超时）")
                 logger_adapter.error(
-                    f"登录失败，当前页面: {current_url} | 登录表单仍在: {login_form_present}")
+                    f"{fail_msg} | 当前页面: {current_url} | 登录表单仍在: {login_form_present}")
                 return {
-                    'status': False, 'msg': '登录失败', 'points': 0,
+                    'status': False, 'msg': fail_msg, 'points': 0,
                     'username': masked_user,
                     'retries': retry_stats['count']
                 }
